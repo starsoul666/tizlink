@@ -1,4 +1,5 @@
-import { Want } from '@kit.AbilityKit';
+import { common, Want, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { commonEventManager } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -7,7 +8,7 @@ import { AppSettings, ProxyNode, RoutingMode, TrafficStats, VpnState } from '../
 import { StorageService } from './StorageService';
 import { MihomoConfigBuilder } from './MihomoConfigBuilder';
 import { MihomoControllerService } from './MihomoControllerService';
-import { APP_BUNDLE_NAME, VPN_STATUS_EVENT } from '../vpn/TizLinkVpnExtensionAbility';
+import { APP_BUNDLE_NAME, VPN_CONTROL_EVENT, VPN_STATUS_EVENT } from '../vpn/TizLinkVpnExtensionAbility';
 
 const DOMAIN: number = 0x3200;
 const TAG: string = 'VpnManager';
@@ -16,10 +17,15 @@ export type VpnUpdateListener = (state: VpnState, traffic: TrafficStats, errorMs
 
 export class VpnManager {
   private static instance: VpnManager | null = null;
+  private abilityContext: common.UIAbilityContext | null = null;
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
   private listeners: Set<VpnUpdateListener> = new Set<VpnUpdateListener>();
   private currentState: VpnState = 'disconnected';
   private currentTraffic: TrafficStats = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
+  private connectedAtMs: number = 0;
+  private bgTaskActive: boolean = false;
+  private bgTaskStarting: boolean = false;
+  private bgTaskCallbacksRegistered: boolean = false;
 
   static getInstance(): VpnManager {
     if (!VpnManager.instance) {
@@ -28,14 +34,131 @@ export class VpnManager {
     return VpnManager.instance;
   }
 
-  async init(): Promise<void> {
-    const savedState: string = await StorageService.getInstance().getVpnRuntimeState();
-    if (savedState === 'connected' && tizlinkNative.isRunning()) {
-      this.currentState = 'connected';
+  async init(context?: common.UIAbilityContext): Promise<void> {
+    if (context) {
+      this.abilityContext = context;
+    }
+    this.registerBackgroundTaskCallbacks();
+    await this.subscribeEvents();
+    await this.syncRuntimeState();
+  }
+
+  private registerBackgroundTaskCallbacks(): void {
+    if (this.bgTaskCallbacksRegistered) {
+      return;
+    }
+    this.bgTaskCallbacksRegistered = true;
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', (info: backgroundTaskManager.ContinuousTaskCancelInfo) => {
+        hilog.warn(DOMAIN, TAG, 'Continuous task cancelled by system: id=%{public}d, reason=%{public}d', info.id, info.reason);
+        this.bgTaskActive = false;
+      });
+    } catch (_e) {
+      // API < 15 does not support continuousTaskCancel listener
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskSuspend', (info: backgroundTaskManager.ContinuousTaskSuspendInfo) => {
+        hilog.warn(DOMAIN, TAG, 'Continuous task suspended: id=%{public}d, reason=%{public}d', info.continuousTaskId, info.suspendReason);
+      });
+      backgroundTaskManager.on('continuousTaskActive', (info: backgroundTaskManager.ContinuousTaskActiveInfo) => {
+        hilog.info(DOMAIN, TAG, 'Continuous task active: id=%{public}d', info.id);
+      });
+    } catch (_e) {
+      // API < 20 does not support suspend/active listeners
+    }
+  }
+
+  private async startContinuousTask(): Promise<void> {
+    if (!this.abilityContext || this.bgTaskActive || this.bgTaskStarting) {
+      return;
+    }
+    this.bgTaskStarting = true;
+    try {
+      const wantAgentInfo: wantAgent.WantAgentInfo = {
+        wants: [
+          {
+            bundleName: APP_BUNDLE_NAME,
+            abilityName: 'EntryAbility'
+          }
+        ],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 0,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      };
+      const agent: WantAgent = await wantAgent.getWantAgent(wantAgentInfo);
+      await backgroundTaskManager.startBackgroundRunning(
+        this.abilityContext,
+        backgroundTaskManager.BackgroundMode.DATA_TRANSFER,
+        agent
+      );
+      this.bgTaskActive = true;
+      hilog.info(DOMAIN, TAG, 'Continuous background task (DATA_TRANSFER) started');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'startBackgroundRunning failed: %{public}s', JSON.stringify(err));
+    } finally {
+      this.bgTaskStarting = false;
+    }
+  }
+
+  private async stopContinuousTask(): Promise<void> {
+    if (!this.abilityContext || !this.bgTaskActive) {
+      return;
+    }
+    try {
+      await backgroundTaskManager.stopBackgroundRunning(this.abilityContext);
+      hilog.info(DOMAIN, TAG, 'Continuous background task stopped');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}s', JSON.stringify(err));
+    } finally {
+      this.bgTaskActive = false;
+    }
+  }
+
+  private publishControlEvent(action: string): void {
+    const params: Record<string, Object> = {
+      'action': action
+    };
+    const options: commonEventManager.CommonEventPublishData = {
+      parameters: params
+    };
+    commonEventManager.publish(VPN_CONTROL_EVENT, options, () => {});
+  }
+
+  private async syncRuntimeState(): Promise<void> {
+    const storage: StorageService = StorageService.getInstance();
+    const savedState: string = await storage.getVpnRuntimeState();
+    const settings: AppSettings = await storage.loadSettings();
+    const controllerAlive: boolean = await MihomoControllerService.getInstance().isControllerAlive(settings.controllerPort);
+
+    if (controllerAlive || tizlinkNative.isRunning()) {
+      if (this.connectedAtMs <= 0) {
+        this.connectedAtMs = Date.now();
+      }
+      this.notifyListeners('connected', this.currentTraffic, '');
+      void this.startContinuousTask();
+      this.publishControlEvent('ping');
+    } else if (savedState === 'connected' || this.currentState === 'connected') {
+      this.connectedAtMs = 0;
+      await storage.setVpnRuntimeState('disconnected');
+      this.notifyListeners('disconnected', { up: 0, down: 0, upTotal: 0, downTotal: 0 }, '');
+      void this.stopContinuousTask();
     } else {
       this.currentState = 'disconnected';
     }
-    await this.subscribeEvents();
+  }
+
+  onAppForeground(): void {
+    hilog.info(DOMAIN, TAG, 'App entered foreground, syncing VPN status');
+    this.publishControlEvent('uiForeground');
+    void this.syncRuntimeState();
+  }
+
+  onAppBackground(): void {
+    hilog.info(DOMAIN, TAG, 'App entered background, pausing 1s VPN UI traffic broadcast');
+    this.publishControlEvent('uiBackground');
+    if (this.currentState === 'connected' || this.currentState === 'connecting') {
+      void this.startContinuousTask();
+    }
   }
 
   addListener(listener: VpnUpdateListener): void {
@@ -49,6 +172,10 @@ export class VpnManager {
 
   getState(): VpnState {
     return this.currentState;
+  }
+
+  getConnectedAtMs(): number {
+    return this.connectedAtMs;
   }
 
   getCoreVersion(): string {
@@ -83,6 +210,14 @@ export class VpnManager {
     }
   }
 
+  private delay(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
   async connect(
     nodes: ProxyNode[],
     selectedNodeId: string,
@@ -91,10 +226,26 @@ export class VpnManager {
     if (nodes.length === 0) {
       return '暂无可用节点，请先刷新订阅或导入节点';
     }
+
+    const wasConnected: boolean = this.currentState === 'connected';
     this.notifyListeners('connecting', { up: 0, down: 0, upTotal: 0, downTotal: 0 }, '');
 
     const configYaml: string = MihomoConfigBuilder.buildConfigYaml(nodes, selectedNodeId, settings);
     await StorageService.getInstance().saveLastConfigYaml(configYaml);
+
+    if (wasConnected) {
+      try {
+        await vpnExtension.stopVpnExtensionAbility({
+          bundleName: APP_BUNDLE_NAME,
+          abilityName: 'TizLinkVpnExtensionAbility'
+        });
+        await this.delay(250);
+      } catch (_e) {
+        // ignore stop error before restart
+      }
+    }
+
+    await this.startContinuousTask();
 
     const want: Want = {
       bundleName: APP_BUNDLE_NAME,
@@ -111,6 +262,7 @@ export class VpnManager {
     } catch (err) {
       const msg: string = err instanceof Error ? err.message : JSON.stringify(err);
       hilog.error(DOMAIN, TAG, 'startVpnExtensionAbility failed: %{public}s', msg);
+      await this.stopContinuousTask();
       this.notifyListeners('disconnected', { up: 0, down: 0, upTotal: 0, downTotal: 0 }, msg);
       return `启动 VPN 失败: ${msg}`;
     }
@@ -132,6 +284,8 @@ export class VpnManager {
     } catch (_e) {
       // ignore
     }
+    await this.stopContinuousTask();
+    this.connectedAtMs = 0;
     await StorageService.getInstance().setVpnRuntimeState('disconnected');
     this.notifyListeners('disconnected', { up: 0, down: 0, upTotal: 0, downTotal: 0 }, '');
   }
@@ -151,6 +305,9 @@ export class VpnManager {
   }
 
   private async subscribeEvents(): Promise<void> {
+    if (this.subscriber) {
+      return;
+    }
     try {
       const subInfo: commonEventManager.CommonEventSubscribeInfo = {
         events: [VPN_STATUS_EVENT]
@@ -167,6 +324,18 @@ export class VpnManager {
           stateStr === 'connected' || stateStr === 'connecting' || stateStr === 'disconnecting'
             ? (stateStr as VpnState)
             : 'disconnected';
+        const connectedAtVal: number = Number(params['connectedAt'] ?? 0) || 0;
+        if (state === 'connected') {
+          if (connectedAtVal > 0) {
+            this.connectedAtMs = connectedAtVal;
+          } else if (this.connectedAtMs <= 0) {
+            this.connectedAtMs = Date.now();
+          }
+          void this.startContinuousTask();
+        } else if (state === 'disconnected') {
+          this.connectedAtMs = 0;
+          void this.stopContinuousTask();
+        }
         const traffic: TrafficStats = {
           up: Number(params['up'] ?? 0) || 0,
           down: Number(params['down'] ?? 0) || 0,

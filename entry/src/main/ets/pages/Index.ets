@@ -70,6 +70,8 @@ struct Index {
     if (state === 'connected' && prevState !== 'connected') {
       this.startDurationTimer();
       void this.refreshPublicIp();
+    } else if (state === 'connected') {
+      this.syncConnectedSeconds();
     } else if (state === 'disconnected') {
       this.stopDurationTimer();
       this.connectedSeconds = 0;
@@ -88,11 +90,23 @@ struct Index {
     VpnManager.getInstance().removeListener(this.vpnListener);
   }
 
+  private syncConnectedSeconds(): void {
+    const startMs: number = VpnManager.getInstance().getConnectedAtMs();
+    if (startMs > 0) {
+      this.connectedSeconds = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    }
+  }
+
   private startDurationTimer(): void {
     this.stopDurationTimer();
-    this.connectedSeconds = 0;
+    this.syncConnectedSeconds();
     this.durationTimerId = setInterval(() => {
-      this.connectedSeconds += 1;
+      const startMs: number = VpnManager.getInstance().getConnectedAtMs();
+      if (startMs > 0) {
+        this.connectedSeconds = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+      } else {
+        this.connectedSeconds += 1;
+      }
     }, 1000);
   }
 

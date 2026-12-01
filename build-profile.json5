@@ -1,6 +1,20 @@
 {
   "app": {
-    "signingConfigs": [],
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "/Users/jwli/.ohos/config/default_tizlink_ydTqdDhtsFRwXfapT0Rc9QjBD2cLh-jEuP_Qn6HTb-k=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "0000001B25B2B8BF130A110F5AF505F7D11F7A799666B1FBA659580229AA0EF83E8E7B44FF96C1076F4917",
+          "profile": "/Users/jwli/.ohos/config/default_tizlink_ydTqdDhtsFRwXfapT0Rc9QjBD2cLh-jEuP_Qn6HTb-k=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "/Users/jwli/.ohos/config/default_tizlink_ydTqdDhtsFRwXfapT0Rc9QjBD2cLh-jEuP_Qn6HTb-k=.p12",
+          "storePassword": "0000001B89897051D0BA60566E94C1CCCD6DE7CFAD243F089C70244A7396D642938D784EC4ABB4B36490AE"
+        }
+      }
+    ],
     "products": [
       {
         "name": "default",

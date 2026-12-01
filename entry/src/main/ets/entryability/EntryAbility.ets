@@ -26,7 +26,7 @@ export default class EntryAbility extends UIAbility {
   private async initializeAndLoad(windowStage: window.WindowStage): Promise<void> {
     try {
       await StorageService.getInstance().init(this.context);
-      await VpnManager.getInstance().init();
+      await VpnManager.getInstance().init(this.context);
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Init services failed: %{public}s', JSON.stringify(err));
     }
@@ -49,6 +49,16 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'Failed to load pages/Index: %{public}s', JSON.stringify(err));
       }
     });
+  }
+
+  onForeground(): void {
+    hilog.info(DOMAIN, TAG, 'TizLink EntryAbility onForeground');
+    VpnManager.getInstance().onAppForeground();
+  }
+
+  onBackground(): void {
+    hilog.info(DOMAIN, TAG, 'TizLink EntryAbility onBackground');
+    VpnManager.getInstance().onAppBackground();
   }
 
   onDestroy(): void {

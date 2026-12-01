@@ -67,6 +67,24 @@ export class MihomoControllerService {
     return clean;
   }
 
+  async isControllerAlive(controllerPort: number): Promise<boolean> {
+    const req: http.HttpRequest = http.createHttp();
+    try {
+      const url: string = `http://127.0.0.1:${controllerPort}/version`;
+      const res: http.HttpResponse = await req.request(url, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 1200,
+        readTimeout: 1200,
+        usingProxy: false
+      });
+      return res.responseCode >= 200 && res.responseCode < 300;
+    } catch (_e) {
+      return false;
+    } finally {
+      req.destroy();
+    }
+  }
+
   async hotSwitchNode(controllerPort: number, nodeName: string): Promise<boolean> {
     const req: http.HttpRequest = http.createHttp();
     try {

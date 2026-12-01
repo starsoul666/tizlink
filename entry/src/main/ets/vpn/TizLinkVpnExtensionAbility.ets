@@ -10,12 +10,22 @@ const DOMAIN: number = 0x3200;
 const TAG: string = 'TizLinkVpnExt';
 export const APP_BUNDLE_NAME: string = 'com.tizlink.app';
 export const VPN_STATUS_EVENT: string = `${APP_BUNDLE_NAME}.VPN_STATUS`;
+export const VPN_CONTROL_EVENT: string = `${APP_BUNDLE_NAME}.VPN_CONTROL`;
+
+interface ErrorWithCode {
+  code?: number;
+}
 
 export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
   private vpnConnection: vpnExtension.VpnConnection | null = null;
   private netConn: connection.NetConnection | null = null;
+  private controlSubscriber: commonEventManager.CommonEventSubscriber | null = null;
   private trafficTimerId: number = -1;
+  private netChangeTimerId: number = -1;
   private tunFd: number = -1;
+  private uiInForeground: boolean = true;
+  private connectedAtMs: number = 0;
+  private isStopping: boolean = false;
 
   onCreate(want: Want): void {
     hilog.info(DOMAIN, TAG, 'TizLinkVpnExtensionAbility onCreate');
@@ -27,12 +37,35 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
     void this.stopVpnPipeline();
   }
 
+  private async createTunWithRetry(vpnConfig: vpnExtension.VpnConfig): Promise<number> {
+    if (!this.vpnConnection) {
+      throw new Error('vpnConnection 未初始化');
+    }
+    try {
+      return await this.vpnConnection.create(vpnConfig);
+    } catch (err) {
+      const codeObj = err as ErrorWithCode;
+      if (codeObj && codeObj.code === 2203002) {
+        hilog.warn(DOMAIN, TAG, 'Existing VPN detected (2203002), destroying and retrying create');
+        try {
+          await this.vpnConnection.destroy();
+        } catch (_ignore) {
+          // ignore
+        }
+        return await this.vpnConnection.create(vpnConfig);
+      }
+      throw new Error(err instanceof Error ? err.message : JSON.stringify(err));
+    }
+  }
+
   private async startVpnPipeline(want: Want): Promise<void> {
+    this.isStopping = false;
     const storage: StorageService = StorageService.getInstance();
     try {
       await storage.init(this.context);
+      await this.subscribeControlEvents();
       await storage.setVpnRuntimeState('connecting');
-      this.publishStatus('connecting', '', 0, 0, 0, 0);
+      this.publishStatus('connecting', '', 0, 0, 0, 0, 0);
 
       const settings: AppSettings = await storage.loadSettings();
       let configYaml: string = '';
@@ -118,7 +151,7 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
         });
       });
 
-      this.tunFd = await this.vpnConnection.create(vpnConfig);
+      this.tunFd = await this.createTunWithRetry(vpnConfig);
       hilog.info(DOMAIN, TAG, 'HarmonyOS VPN TUN created, fd=%{public}d', this.tunFd);
 
       if (this.tunFd <= 0) {
@@ -140,25 +173,49 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
         throw new Error(`Mihomo StartTun 失败: ${startErr}`);
       }
 
+      if (this.isStopping) {
+        hilog.warn(DOMAIN, TAG, 'startVpnPipeline aborted because onDestroy already started');
+        return;
+      }
+
+      this.connectedAtMs = Date.now();
       this.registerNetworkObserver();
-      this.startTrafficBroadcast();
+      if (this.uiInForeground) {
+        this.startTrafficBroadcast();
+      }
 
       await storage.setVpnRuntimeState('connected');
-      this.publishStatus('connected', '', 0, 0, 0, 0);
+      this.publishStatus('connected', '', 0, 0, 0, 0, this.connectedAtMs);
       hilog.info(DOMAIN, TAG, 'TizLink Mihomo VPN started successfully');
     } catch (err) {
       const msg: string = err instanceof Error ? err.message : JSON.stringify(err);
       hilog.error(DOMAIN, TAG, 'startVpnPipeline failed: %{public}s', msg);
       await storage.setVpnRuntimeState('disconnected');
-      this.publishStatus('disconnected', msg, 0, 0, 0, 0);
+      this.publishStatus('disconnected', msg, 0, 0, 0, 0, 0);
       await this.stopVpnPipeline();
     }
   }
 
   private async stopVpnPipeline(): Promise<void> {
-    if (this.trafficTimerId !== -1) {
-      clearInterval(this.trafficTimerId);
-      this.trafficTimerId = -1;
+    if (this.isStopping) {
+      return;
+    }
+    this.isStopping = true;
+
+    this.stopTrafficBroadcast();
+
+    if (this.netChangeTimerId !== -1) {
+      clearTimeout(this.netChangeTimerId);
+      this.netChangeTimerId = -1;
+    }
+
+    if (this.controlSubscriber) {
+      try {
+        commonEventManager.unsubscribe(this.controlSubscriber, () => {});
+      } catch (_e) {
+        // ignore
+      }
+      this.controlSubscriber = null;
     }
 
     if (this.netConn) {
@@ -187,13 +244,61 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
       this.vpnConnection = null;
     }
     this.tunFd = -1;
+    this.connectedAtMs = 0;
 
     try {
       await StorageService.getInstance().setVpnRuntimeState('disconnected');
     } catch (_e) {
       // ignore
     }
-    this.publishStatus('disconnected', '', 0, 0, 0, 0);
+    this.publishStatus('disconnected', '', 0, 0, 0, 0, 0);
+  }
+
+  private async subscribeControlEvents(): Promise<void> {
+    if (this.controlSubscriber) {
+      return;
+    }
+    try {
+      const subInfo: commonEventManager.CommonEventSubscribeInfo = {
+        events: [VPN_CONTROL_EVENT]
+      };
+      this.controlSubscriber = await commonEventManager.createSubscriber(subInfo);
+      commonEventManager.subscribe(this.controlSubscriber, (err, data) => {
+        if (err || !data || !data.parameters) {
+          return;
+        }
+        const params = data.parameters as Record<string, Object>;
+        const action: string = String(params['action'] ?? '');
+        if (action === 'uiBackground') {
+          this.uiInForeground = false;
+          this.stopTrafficBroadcast();
+          hilog.info(DOMAIN, TAG, 'UI entered background, paused 1s traffic broadcast');
+        } else if (action === 'uiForeground') {
+          this.uiInForeground = true;
+          this.publishCurrentSnapshot();
+          if (tizlinkNative.isRunning()) {
+            this.startTrafficBroadcast();
+          }
+          hilog.info(DOMAIN, TAG, 'UI returned to foreground, resumed traffic broadcast');
+        } else if (action === 'ping') {
+          this.publishCurrentSnapshot();
+        }
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'subscribeControlEvents failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private scheduleNetworkChange(): void {
+    if (this.netChangeTimerId !== -1) {
+      clearTimeout(this.netChangeTimerId);
+    }
+    this.netChangeTimerId = setTimeout(() => {
+      this.netChangeTimerId = -1;
+      if (!this.isStopping && tizlinkNative.isRunning()) {
+        tizlinkNative.notifyNetworkChange();
+      }
+    }, 1500);
   }
 
   private registerNetworkObserver(): void {
@@ -201,38 +306,55 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
       this.netConn = connection.createNetConnection();
       this.netConn.register(() => {});
       this.netConn.on('netAvailable', () => {
-        tizlinkNative.notifyNetworkChange();
+        this.scheduleNetworkChange();
+      });
+      this.netConn.on('netLost', () => {
+        this.scheduleNetworkChange();
       });
       this.netConn.on('netCapabilitiesChange', () => {
-        tizlinkNative.notifyNetworkChange();
+        this.scheduleNetworkChange();
       });
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'registerNetworkObserver failed: %{public}s', JSON.stringify(err));
     }
   }
 
-  private startTrafficBroadcast(): void {
+  private stopTrafficBroadcast(): void {
     if (this.trafficTimerId !== -1) {
       clearInterval(this.trafficTimerId);
+      this.trafficTimerId = -1;
     }
+  }
+
+  private publishCurrentSnapshot(): void {
+    if (!tizlinkNative.isRunning()) {
+      this.publishStatus('disconnected', '', 0, 0, 0, 0, 0);
+      return;
+    }
+    try {
+      const raw: string = tizlinkNative.getTraffic();
+      const stats = JSON.parse(raw) as TrafficStats;
+      this.publishStatus(
+        'connected',
+        '',
+        stats.up || 0,
+        stats.down || 0,
+        stats.upTotal || 0,
+        stats.downTotal || 0,
+        this.connectedAtMs
+      );
+    } catch (_e) {
+      this.publishStatus('connected', '', 0, 0, 0, 0, this.connectedAtMs);
+    }
+  }
+
+  private startTrafficBroadcast(): void {
+    this.stopTrafficBroadcast();
     this.trafficTimerId = setInterval(() => {
-      if (!tizlinkNative.isRunning()) {
+      if (!this.uiInForeground || !tizlinkNative.isRunning()) {
         return;
       }
-      try {
-        const raw: string = tizlinkNative.getTraffic();
-        const stats = JSON.parse(raw) as TrafficStats;
-        this.publishStatus(
-          'connected',
-          '',
-          stats.up || 0,
-          stats.down || 0,
-          stats.upTotal || 0,
-          stats.downTotal || 0
-        );
-      } catch (_e) {
-        // ignore parse errors
-      }
+      this.publishCurrentSnapshot();
     }, 1000);
   }
 
@@ -242,7 +364,8 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
     up: number,
     down: number,
     upTotal: number,
-    downTotal: number
+    downTotal: number,
+    connectedAt: number
   ): void {
     const params: Record<string, Object> = {
       'state': state,
@@ -250,7 +373,8 @@ export default class TizLinkVpnExtensionAbility extends VpnExtensionAbility {
       'up': up,
       'down': down,
       'upTotal': upTotal,
-      'downTotal': downTotal
+      'downTotal': downTotal,
+      'connectedAt': connectedAt
     };
     const options: commonEventManager.CommonEventPublishData = {
       parameters: params

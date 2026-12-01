@@ -18,6 +18,8 @@ export class MihomoConfigBuilder {
     lines.push(`ipv6: ${settings.enableIpv6}`);
     lines.push(`unified-delay: true`);
     lines.push(`tcp-concurrent: true`);
+    lines.push(`keep-alive-idle: 15`);
+    lines.push(`keep-alive-interval: 15`);
     lines.push(`external-controller: 127.0.0.1:${settings.controllerPort}`);
     lines.push(`secret: ""`);
     lines.push(`geodata-mode: true`);
