@@ -297,10 +297,21 @@ struct Index {
     this.settings.relayRegion = region;
     this.settings = this.cloneSettings();
     await StorageService.getInstance().saveSettings(this.settings);
+    if (this.nodes.length > 0) {
+      const updatedNodes: ProxyNode[] = await ApiService.getInstance().applyRelayToNodes(
+        this.nodes,
+        this.settings,
+        this.subscription
+      );
+      this.nodes = updatedNodes;
+      await StorageService.getInstance().saveNodes(updatedNodes);
+    }
     this.showToast(
       region === 'cn'
         ? I18n.t('已切换为国内线路', 'Switched to Domestic Line')
-        : I18n.t('已切换为国际线路', 'Switched to Global Line')
+        : (region === 'global'
+          ? I18n.t('已切换为国际线路', 'Switched to Global Line')
+          : I18n.t('已切换为自动线路', 'Switched to Auto Line'))
     );
     if (this.vpnState === 'connected') {
       await VpnManager.getInstance().connect(this.nodes, this.selectedNodeId, this.settings);
@@ -436,9 +447,20 @@ struct Index {
   private async handleLineSaved(regionChanged: boolean, apiChanged: boolean): Promise<void> {
     if (apiChanged) {
       await this.syncAllRemoteData(true);
-    } else if (regionChanged && this.vpnState === 'connected') {
-      this.showToast(I18n.t('线路已切换，正在重新连接...', 'Reconnecting with new line...'));
-      await VpnManager.getInstance().connect(this.nodes, this.selectedNodeId, this.settings);
+    } else if (regionChanged) {
+      if (this.nodes.length > 0) {
+        const updatedNodes: ProxyNode[] = await ApiService.getInstance().applyRelayToNodes(
+          this.nodes,
+          this.settings,
+          this.subscription
+        );
+        this.nodes = updatedNodes;
+        await StorageService.getInstance().saveNodes(updatedNodes);
+      }
+      if (this.vpnState === 'connected') {
+        this.showToast(I18n.t('线路已切换，正在重新连接...', 'Reconnecting with new line...'));
+        await VpnManager.getInstance().connect(this.nodes, this.selectedNodeId, this.settings);
+      }
     }
   }
 

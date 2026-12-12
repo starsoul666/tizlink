@@ -1,4 +1,6 @@
 import { http } from '@kit.NetworkKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ApiResult,
@@ -6,20 +8,39 @@ import {
   AppSettings,
   AuthSession,
   createEmptySubscription,
+  DEFAULT_WHMCS_API_URL,
   InviteSummary,
   NoticeItem,
   OrderItem,
   PaymentMethod,
   PlanItem,
   ProxyNode,
+  RelayRegion,
   SubscriptionInfo
 } from '../model/Models';
 import { SubscriptionParser } from './SubscriptionParser';
 
 const DOMAIN: number = 0x3200;
 const TAG: string = 'ApiService';
+const REMOTE_CONFIG_URL: string = 'https://okoss1.tizlink.net/tizlink/config.json';
+const REMOTE_CONFIG_AES_KEY: string = 'HaMKWnzBiGawozq7N4dtKRYvO1M33sQ35G35djChlps=';
+const REMOTE_CONFIG_TTL_MS: number = 5 * 60 * 1000;
 
 type JsonMap = Record<string, Object | undefined>;
+
+export interface RelayTierConfig {
+  low: string[];
+  high: string[];
+  thresholdGb: number;
+}
+
+export interface RemoteAppConfig {
+  whmcsApiUrl: string;
+  subscribeDomainReplace: boolean;
+  relayDefault: string;
+  relayCn: RelayTierConfig;
+  relayGlobal: RelayTierConfig;
+}
 
 export interface LoginPayload {
   token: string;
@@ -46,12 +67,182 @@ export interface CheckoutResult {
 export class ApiService {
   private static instance: ApiService | null = null;
   private cachedWhmcsInvite: InviteSummary | null = null;
+  private cachedRemoteConfig: RemoteAppConfig | null = null;
+  private cachedRemoteConfigAtMs: number = 0;
 
   static getInstance(): ApiService {
     if (!ApiService.instance) {
       ApiService.instance = new ApiService();
     }
     return ApiService.instance;
+  }
+
+  private parseStringArray(raw: Object | undefined): string[] {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    const out: string[] = [];
+    for (const item of raw as Object[]) {
+      const s: string = String(item ?? '').trim();
+      if (s.length > 0) {
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  private parseRelayTierConfig(regionObj: Object | undefined): RelayTierConfig {
+    const regionMap = regionObj as JsonMap | undefined;
+    const defMap = regionMap ? (regionMap['default'] as JsonMap | undefined) : undefined;
+    return {
+      low: this.parseStringArray(defMap?.['low']),
+      high: this.parseStringArray(defMap?.['high']),
+      thresholdGb: Number(defMap?.['threshold_gb'] ?? 0) || 0
+    };
+  }
+
+  private async decryptRemoteConfigEnvelope(envelope: JsonMap): Promise<JsonMap> {
+    const encrypted: boolean = envelope['encrypted'] === true;
+    const algorithm: string = String(envelope['algorithm'] ?? '').toLowerCase();
+    const b64Data: string = String(envelope['data'] ?? '');
+    if (!encrypted || algorithm !== 'aes-256-gcm' || b64Data.length === 0) {
+      return envelope;
+    }
+
+    const b64: util.Base64Helper = new util.Base64Helper();
+    const keyBytes: Uint8Array = b64.decodeSync(REMOTE_CONFIG_AES_KEY);
+    const rawBytes: Uint8Array = b64.decodeSync(b64Data);
+    if (rawBytes.length <= 28) {
+      throw new Error('Encrypted config payload too short');
+    }
+
+    const nonce: Uint8Array = rawBytes.slice(0, 12);
+    const ciphertext: Uint8Array = rawBytes.slice(12, rawBytes.length - 16);
+    const authTag: Uint8Array = rawBytes.slice(rawBytes.length - 16);
+
+    const symKeyGen: cryptoFramework.SymKeyGenerator = cryptoFramework.createSymKeyGenerator('AES256');
+    const symKey: cryptoFramework.SymKey = await symKeyGen.convertKey({ data: keyBytes });
+    const cipher: cryptoFramework.Cipher = cryptoFramework.createCipher('AES256|GCM|NoPadding');
+    const gcmParams: cryptoFramework.GcmParamsSpec = {
+      iv: { data: nonce },
+      aad: { data: new Uint8Array(0) },
+      authTag: { data: authTag },
+      algName: 'GcmParamsSpec'
+    };
+    await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, symKey, gcmParams);
+    const plainBlob: cryptoFramework.DataBlob = await cipher.doFinal({ data: ciphertext });
+    const decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
+    const plainText: string = decoder.decodeToString(plainBlob.data);
+    return JSON.parse(plainText) as JsonMap;
+  }
+
+  async fetchRemoteConfig(forceRefresh: boolean = false): Promise<RemoteAppConfig | null> {
+    const now: number = Date.now();
+    if (!forceRefresh && this.cachedRemoteConfig && now - this.cachedRemoteConfigAtMs < REMOTE_CONFIG_TTL_MS) {
+      return this.cachedRemoteConfig;
+    }
+    try {
+      const res: ApiResult<JsonMap> = await this.requestJson(
+        REMOTE_CONFIG_URL,
+        http.RequestMethod.GET,
+        {
+          'User-Agent': `AegisClient/${APP_VERSION}`,
+          'Accept': 'application/json'
+        }
+      );
+      if (!res.ok || !res.data) {
+        hilog.warn(DOMAIN, TAG, 'Failed to fetch remote config.json: %{public}s', res.message);
+        return this.cachedRemoteConfig;
+      }
+      const cfgMap: JsonMap = await this.decryptRemoteConfigEnvelope(res.data);
+      const parsed: RemoteAppConfig = {
+        whmcsApiUrl: String(cfgMap['whmcs_api_url'] ?? '').trim(),
+        subscribeDomainReplace: cfgMap['subscribe_domain_replace'] === true,
+        relayDefault: String(cfgMap['relay_default'] ?? 'cn').trim().toLowerCase(),
+        relayCn: this.parseRelayTierConfig(cfgMap['relay_cn']),
+        relayGlobal: this.parseRelayTierConfig(cfgMap['relay_global'])
+      };
+      this.cachedRemoteConfig = parsed;
+      this.cachedRemoteConfigAtMs = now;
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'Loaded remote config: replace=%{public}s default=%{public}s cnLow=%{public}s cnHigh=%{public}s threshold=%{public}dGB',
+        String(parsed.subscribeDomainReplace),
+        parsed.relayDefault,
+        parsed.relayCn.low[0] ?? '',
+        parsed.relayCn.high[0] ?? '',
+        parsed.relayCn.thresholdGb
+      );
+      return parsed;
+    } catch (err) {
+      const msg: string = err instanceof Error ? err.message : JSON.stringify(err);
+      hilog.warn(DOMAIN, TAG, 'Decrypt/parse remote config failed: %{public}s', msg);
+      return this.cachedRemoteConfig;
+    }
+  }
+
+  resolveRelayDomain(
+    remoteCfg: RemoteAppConfig | null,
+    relayRegion: RelayRegion,
+    usedBytes: number
+  ): string {
+    if (!remoteCfg || !remoteCfg.subscribeDomainReplace) {
+      return '';
+    }
+    let effectiveRegion: string = relayRegion;
+    if (effectiveRegion === 'auto') {
+      effectiveRegion = remoteCfg.relayDefault === 'global' ? 'global' : 'cn';
+    }
+    const tierCfg: RelayTierConfig = effectiveRegion === 'global'
+      ? remoteCfg.relayGlobal
+      : remoteCfg.relayCn;
+    const usedGb: number = usedBytes / (1024 * 1024 * 1024);
+    if (tierCfg.high.length > 0 && tierCfg.thresholdGb > 0 && usedGb >= tierCfg.thresholdGb) {
+      return tierCfg.high[0];
+    }
+    if (tierCfg.low.length > 0) {
+      return tierCfg.low[0];
+    }
+    return tierCfg.high.length > 0 ? tierCfg.high[0] : '';
+  }
+
+  async applyRelayToNodes(
+    nodes: ProxyNode[],
+    settings: AppSettings,
+    subscription: SubscriptionInfo
+  ): Promise<ProxyNode[]> {
+    if (nodes.length === 0) {
+      return nodes;
+    }
+    const remoteCfg: RemoteAppConfig | null = await this.fetchRemoteConfig(false);
+    const usedBytes: number = (subscription.usedUpload || 0) + (subscription.usedDownload || 0);
+    const relayDomain: string = this.resolveRelayDomain(remoteCfg, settings.relayRegion, usedBytes);
+    if (relayDomain.length === 0) {
+      return nodes;
+    }
+    const quotedRelay: string = SubscriptionParser.yamlQuote(relayDomain);
+    return nodes.map((n: ProxyNode): ProxyNode => {
+      const updatedYaml: string[] = n.rawYamlLines.map((line: string): string => {
+        if (line.startsWith('    server:')) {
+          return `    server: ${quotedRelay}`;
+        }
+        return line;
+      });
+      const updated: ProxyNode = {
+        id: n.id,
+        name: n.name,
+        type: n.type,
+        server: relayDomain,
+        port: n.port,
+        countryCode: n.countryCode,
+        regionLabel: n.regionLabel,
+        latencyMs: n.latencyMs,
+        rawYamlLines: updatedYaml,
+        rawUri: n.rawUri
+      };
+      return updated;
+    });
   }
 
   private formatHttpError(err: Object, url: string): string {
@@ -176,7 +367,13 @@ export class ApiService {
     extraHeaders: Record<string, string>,
     formParams?: Record<string, string>
   ): Promise<ApiResult<JsonMap>> {
-    const apiUrl: string = settings.whmcsApiUrl.trim();
+    let apiUrl: string = settings.whmcsApiUrl.trim();
+    if (apiUrl.length === 0 || apiUrl === DEFAULT_WHMCS_API_URL) {
+      const remoteCfg: RemoteAppConfig | null = await this.fetchRemoteConfig(false);
+      if (remoteCfg && remoteCfg.whmcsApiUrl.length > 0) {
+        apiUrl = remoteCfg.whmcsApiUrl;
+      }
+    }
     if (apiUrl.length === 0) {
       return { ok: false, message: '未配置 TizLink API 地址' };
     }
@@ -249,7 +446,12 @@ export class ApiService {
     return n;
   }
 
-  private parseWhmcsLoginData(root: JsonMap, fallbackEmail: string): WhmcsSyncBundle {
+  private parseWhmcsLoginData(
+    root: JsonMap,
+    fallbackEmail: string,
+    remoteCfg: RemoteAppConfig | null,
+    relayRegion: RelayRegion
+  ): WhmcsSyncBundle {
     const info: SubscriptionInfo = createEmptySubscription();
     info.email = String(root['email'] ?? fallbackEmail);
     info.balance = Number(root['balance'] ?? 0) || 0;
@@ -285,6 +487,12 @@ export class ApiService {
       info.resetDay = Number(pkg['days_to_traffic_reset'] ?? pkg['reset_day'] ?? 0) || 0;
       info.subscribeUrl = String(pkg['subscribe_url'] ?? pkg['subscription_url'] ?? '');
 
+      const relayDomain: string = this.resolveRelayDomain(
+        remoteCfg,
+        relayRegion,
+        info.usedUpload + info.usedDownload
+      );
+
       const rawNodes = pkg['node'];
       if (Array.isArray(rawNodes)) {
         const usedNames: Set<string> = new Set<string>();
@@ -293,7 +501,8 @@ export class ApiService {
             rawNodes[i] as JsonMap,
             info.uuid,
             i,
-            usedNames
+            usedNames,
+            relayDomain
           );
           if (parsed) {
             nodes.push(parsed);
@@ -313,10 +522,12 @@ export class ApiService {
     n: JsonMap,
     pkgUuid: string,
     index: number,
-    usedNames: Set<string>
+    usedNames: Set<string>,
+    relayDomain: string
   ): ProxyNode | null {
     const rawName: string = String(n['name'] ?? '').trim();
-    const server: string = String(n['address'] ?? n['server'] ?? '').trim();
+    const rawServer: string = String(n['address'] ?? n['server'] ?? '').trim();
+    const server: string = relayDomain.length > 0 ? relayDomain : rawServer;
     const port: number = Number(n['client_port'] ?? n['port'] ?? 443) || 443;
     const lastOnline: number = Number(n['last_online'] ?? 1) || 0;
 
@@ -361,6 +572,7 @@ export class ApiService {
       yaml.push(`    password: ${SubscriptionParser.yamlQuote(uuidOrPwd)}`);
       if (sni.length > 0) {
         yaml.push(`    sni: ${SubscriptionParser.yamlQuote(sni)}`);
+        yaml.push(`    client-fingerprint: chrome`);
       }
       yaml.push(`    skip-cert-verify: ${allowInsecure}`);
       yaml.push(`    udp: true`);
@@ -454,8 +666,9 @@ export class ApiService {
     if (!res.ok || !res.data) {
       return { ok: false, message: res.message };
     }
+    const remoteCfg: RemoteAppConfig | null = await this.fetchRemoteConfig(false);
     const token: string = String(res.data['token'] ?? `whmcs:${email}`);
-    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, email);
+    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, email, remoteCfg, settings.relayRegion);
     return {
       ok: true,
       message: `登录成功，已获取 ${bundle.nodes.length} 个节点`,
@@ -485,7 +698,8 @@ export class ApiService {
     if (!res.ok || !res.data) {
       return { ok: false, message: res.message };
     }
-    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, auth.email);
+    const remoteCfg: RemoteAppConfig | null = await this.fetchRemoteConfig(true);
+    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, auth.email, remoteCfg, settings.relayRegion);
     return {
       ok: true,
       message: `已同步 ${bundle.nodes.length} 个节点`,
@@ -513,8 +727,9 @@ export class ApiService {
     if (!res.ok || !res.data) {
       return { ok: false, message: res.message };
     }
+    const remoteCfg: RemoteAppConfig | null = await this.fetchRemoteConfig(false);
     const token: string = String(res.data['token'] ?? `whmcs:${email}`);
-    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, email);
+    const bundle: WhmcsSyncBundle = this.parseWhmcsLoginData(res.data, email, remoteCfg, settings.relayRegion);
     return {
       ok: true,
       message: '注册成功',
